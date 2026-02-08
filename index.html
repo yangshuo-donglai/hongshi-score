@@ -1,0 +1,512 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>红十计分（4/5人模式切换）</title>
+  <style>
+    body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial,"PingFang SC","Microsoft YaHei";margin:16px;line-height:1.4}
+    h1{font-size:18px;margin:0 0 12px}
+    .card{border:1px solid #ddd;border-radius:10px;padding:12px;margin:10px 0}
+    .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+    label{display:flex;gap:6px;align-items:center}
+    input[type="text"]{padding:8px;border:1px solid #ccc;border-radius:8px;min-width:220px}
+    select,button{padding:8px 10px;border:1px solid #ccc;border-radius:8px;background:#fff}
+    button{cursor:pointer}
+    table{border-collapse:collapse;width:100%}
+    th,td{border-bottom:1px solid #eee;padding:8px;text-align:left}
+    .small{color:#666;font-size:12px}
+    .pill{display:inline-block;padding:2px 8px;border:1px solid #ddd;border-radius:999px;font-size:12px}
+  </style>
+</head>
+<body>
+  <h1>红十计分（4人/5人模式切换）</h1>
+  <div class="small">
+    用法：先选“模式（4/5人）”并输入玩家名字；勾选红十方成员；选择胜负、抓到几家、明打/暗打；点“记这一局”。<br/>
+    注意：切换 4/5 人模式会自动清空当前分数与局记录（开启新一段计分）。<br/>
+    ✅ 已增强：自动本地保存/恢复（误关/刷新也不丢）。
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <label>模式：
+        <select id="playerCount">
+          <option value="5" selected>5人</option>
+          <option value="4">4人</option>
+        </select>
+      </label>
+
+      <label>玩家（逗号分隔）：
+        <input id="names" type="text" value="A,B,C,D,E" />
+      </label>
+
+      <button id="applyNames">应用（重置并载入）</button>
+      <button id="resetScores">清零总分</button>
+      <button id="clearLocal">清空本地存档</button>
+    </div>
+    <div class="small" style="margin-top:8px" id="namesHint"></div>
+    <div id="playersArea" style="margin-top:10px"></div>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <label>红十方人数：
+        <select id="redTeamSize">
+          <option value="2" selected>2人（两张红十分在两人手里）</option>
+          <option value="1">1人（双红十，1打4/3）</option>
+        </select>
+      </label>
+
+      <label>结果：
+        <select id="result">
+          <option value="redWin" selected>红十方赢</option>
+          <option value="redLose">红十方输</option>
+          <option value="draw">和局</option>
+        </select>
+      </label>
+
+      <label>抓到几家：
+        <select id="caught"></select>
+      </label>
+
+      <label><input id="ming" type="checkbox" /> 明打（×2）</label>
+
+      <button id="addRound">记这一局</button>
+      <button id="undo">撤销上一局</button>
+    </div>
+    <div class="small" style="margin-top:8px">
+      “抓到几家”= 游戏结束时，对方阵营里还没出完的人数（会随4/5人、2v2/2v3/1v3/1v4自动限制范围）。
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row" style="justify-content:space-between">
+      <div><span class="pill">总分榜</span></div>
+      <button id="exportCsv">导出CSV</button>
+    </div>
+    <div style="overflow:auto;margin-top:8px">
+      <table id="scoreTable">
+        <thead><tr><th>玩家</th><th>阵营</th><th>总分</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row"><span class="pill">局记录</span></div>
+    <div id="history" class="small" style="margin-top:8px"></div>
+  </div>
+
+<script>
+(() => {
+  // ====== Local save/load (localStorage) ======
+  const STORAGE_KEY = "hongshi_score_state_v3";
+
+  function safeJsonParse(s) {
+    try { return JSON.parse(s); } catch { return null; }
+  }
+
+  function mapToObj(m) {
+    const o = {};
+    m.forEach((v, k) => { o[k] = v; });
+    return o;
+  }
+
+  function objToMap(o) {
+    const m = new Map();
+    if (!o || typeof o !== "object") return m;
+    for (const k of Object.keys(o)) m.set(k, Number(o[k]) || 0);
+    return m;
+  }
+
+  function deltaMapToObj(dm) {
+    const o = {};
+    dm.forEach((v, k) => { o[k] = v; });
+    return o;
+  }
+
+  function deltaObjToMap(o) {
+    const m = new Map();
+    if (!o || typeof o !== "object") return m;
+    for (const k of Object.keys(o)) m.set(k, Number(o[k]) || 0);
+    return m;
+  }
+
+  let state = {
+    players: [],
+    scores: new Map(),
+    redTeam: new Set(),
+    history: [] // each: {desc, delta: Map(name->d)}
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  function getPlayerCount() { return Number($("playerCount").value); }
+
+  function saveToLocal() {
+    const snapshot = {
+      v: 3,
+      ui: {
+        playerCount: $("playerCount").value,
+        names: $("names").value,
+        redTeamSize: $("redTeamSize").value,
+        result: $("result").value,
+        caught: $("caught").value,
+        ming: $("ming").checked
+      },
+      data: {
+        players: state.players,
+        redTeam: [...state.redTeam],
+        scores: mapToObj(state.scores),
+        history: state.history.map(h => ({
+          desc: h.desc,
+          delta: deltaMapToObj(h.delta)
+        }))
+      }
+    };
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(snapshot));
+  }
+
+  function clearLocal() {
+    localStorage.removeItem(STORAGE_KEY);
+  }
+
+  function restoreFromLocal() {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return false;
+
+    const snap = safeJsonParse(raw);
+    if (!snap || !snap.ui || !snap.data) return false;
+
+    // restore UI first
+    $("playerCount").value = String(snap.ui.playerCount ?? "5");
+    $("names").value = String(snap.ui.names ?? "");
+
+    updateRedTeamSizeLabel();
+    $("redTeamSize").value = String(snap.ui.redTeamSize ?? "2");
+
+    updateCaughtOptions();
+    $("result").value = String(snap.ui.result ?? "redWin");
+    $("ming").checked = !!snap.ui.ming;
+
+    // caught must exist in options
+    const wantedCaught = String(snap.ui.caught ?? "1");
+    const has = [...$("caught").options].some(o => o.value === wantedCaught);
+    $("caught").value = has ? wantedCaught : $("caught").options[0]?.value || "1";
+
+    // restore data
+    state.players = Array.isArray(snap.data.players) ? snap.data.players : [];
+    state.redTeam = new Set(Array.isArray(snap.data.redTeam) ? snap.data.redTeam : []);
+    state.scores = objToMap(snap.data.scores);
+
+    const hist = Array.isArray(snap.data.history) ? snap.data.history : [];
+    state.history = hist.map(h => ({
+      desc: String(h.desc ?? ""),
+      delta: deltaObjToMap(h.delta)
+    }));
+
+    // if players empty -> fail
+    if (state.players.length === 0) return false;
+
+    renderPlayersPicker();
+    renderScoreTable();
+    renderHistory();
+
+    const hint = $("namesHint");
+    hint.textContent = `已从本地恢复：${state.players.join("、")}`;
+    hint.style.color = "#666";
+    return true;
+  }
+
+  // ====== Existing logic ======
+  function updateRedTeamSizeLabel() {
+    const pc = getPlayerCount();
+    const sel = $("redTeamSize");
+    const opt1 = [...sel.options].find(o => o.value === "1");
+    if (opt1) opt1.textContent = pc === 5 ? "1人（双红十，1打4）" : "1人（双红十，1打3）";
+  }
+
+  function updateCaughtOptions() {
+    const pc = getPlayerCount();
+    const redSize = Number($("redTeamSize").value);
+    const isDouble = redSize === 1;
+    const maxCaught = isDouble ? (pc - 1) : (pc - redSize);
+
+    const caughtSel = $("caught");
+    const current = Number(caughtSel.value || "1");
+    caughtSel.innerHTML = "";
+    for (let i = 1; i <= maxCaught; i++) {
+      const opt = document.createElement("option");
+      opt.value = String(i);
+      opt.textContent = String(i);
+      caughtSel.appendChild(opt);
+    }
+    caughtSel.value = String(Math.min(current, maxCaught));
+  }
+
+  function parseNamesToCount() {
+    const raw = $("names").value.trim();
+    const names = raw.split(/[,，\s]+/).map(s => s.trim()).filter(Boolean);
+    const uniq = [...new Set(names)];
+    const pc = getPlayerCount();
+
+    const hint = $("namesHint");
+    if (uniq.length < pc) {
+      hint.textContent = `当前输入 ${uniq.length} 人，本模式需要 ${pc} 人：请补齐名字（逗号分隔）。`;
+      hint.style.color = "#b42318";
+      return null;
+    }
+    if (uniq.length > pc) {
+      hint.textContent = `你输入了 ${uniq.length} 人，本模式按前 ${pc} 人计分：${uniq.slice(0, pc).join("、")}`;
+      hint.style.color = "#666";
+      return uniq.slice(0, pc);
+    }
+    hint.textContent = `本模式玩家：${uniq.join("、")}`;
+    hint.style.color = "#666";
+    return uniq;
+  }
+
+  function initPlayers(names) {
+    state.players = names;
+    state.scores = new Map(names.map(n => [n, 0]));
+    state.redTeam = new Set();
+    state.history = [];
+    renderPlayersPicker();
+    renderScoreTable();
+    renderHistory();
+  }
+
+  function renderPlayersPicker() {
+    const box = $("playersArea");
+    box.innerHTML = "";
+    if (state.players.length === 0) return;
+
+    const title = document.createElement("div");
+    title.className = "small";
+    title.textContent = "勾选红十方成员：";
+    box.appendChild(title);
+
+    const wrap = document.createElement("div");
+    wrap.className = "row";
+    wrap.style.marginTop = "6px";
+
+    state.players.forEach(name => {
+      const lab = document.createElement("label");
+      lab.style.border = "1px solid #ddd";
+      lab.style.borderRadius = "999px";
+      lab.style.padding = "6px 10px";
+
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = state.redTeam.has(name);
+      cb.onchange = () => {
+        if (cb.checked) state.redTeam.add(name);
+        else state.redTeam.delete(name);
+        renderScoreTable();
+        saveToLocal();
+      };
+
+      const span = document.createElement("span");
+      span.textContent = name;
+
+      lab.appendChild(cb);
+      lab.appendChild(span);
+      wrap.appendChild(lab);
+    });
+
+    box.appendChild(wrap);
+
+    const hint = document.createElement("div");
+    hint.className = "small";
+    hint.style.marginTop = "8px";
+    hint.innerHTML = `当前红十方：<b>${[...state.redTeam].join("、") || "未选择"}</b>`;
+    box.appendChild(hint);
+  }
+
+  // 5人：保持原表；4人：对称/配平（总分不漂移）
+  function calcRoundDelta({result, caught, isMing, redTeamSize, playerCount}) {
+    const delta = new Map(state.players.map(n => [n, 0]));
+    if (result === "draw") return delta;
+
+    const red = state.redTeam;
+    const others = new Set(state.players.filter(n => !red.has(n)));
+    const isDouble = redTeamSize === 1;
+
+    let redEach = 0;
+    let otherEach = 0;
+
+    if (playerCount === 5) {
+      if (result === "redWin") {
+        if (caught === 1) { redEach = 3; otherEach = -2; }
+        else if (caught === 2) { redEach = 6; otherEach = -4; }
+        else if (caught === 3) { redEach = 9; otherEach = -6; }
+        else if (caught === 4) { redEach = 24; otherEach = -6; }
+      } else {
+        if (!isDouble) {
+          if (caught === 1) { redEach = -3; otherEach = 2; }
+          else if (caught === 2) { redEach = -6; otherEach = 4; }
+          else { redEach = -6; otherEach = 4; }
+        } else {
+          redEach = -8; otherEach = 2;
+        }
+      }
+    } else {
+      if (!isDouble) {
+        if (result === "redWin") {
+          if (caught === 1) { redEach = 3; otherEach = -3; }
+          else if (caught === 2) { redEach = 6; otherEach = -6; }
+        } else {
+          if (caught === 1) { redEach = -3; otherEach = 3; }
+          else if (caught === 2) { redEach = -6; otherEach = 6; }
+        }
+      } else {
+        const otherAbs = caught * 2; // 1->2, 2->4, 3->6
+        otherEach = (result === "redWin") ? -otherAbs : otherAbs;
+        redEach = -3 * otherEach;
+      }
+    }
+
+    const mult = isMing ? 2 : 1;
+    redEach *= mult;
+    otherEach *= mult;
+
+    red.forEach(n => delta.set(n, delta.get(n) + redEach));
+    others.forEach(n => delta.set(n, delta.get(n) + otherEach));
+
+    return delta;
+  }
+
+  function applyDelta(delta) {
+    delta.forEach((d, n) => state.scores.set(n, (state.scores.get(n) || 0) + d));
+  }
+
+  function renderScoreTable() {
+    const tb = $("scoreTable").querySelector("tbody");
+    tb.innerHTML = "";
+    state.players.forEach(name => {
+      const tr = document.createElement("tr");
+      const tdN = document.createElement("td"); tdN.textContent = name;
+      const tdT = document.createElement("td"); tdT.textContent = state.redTeam.has(name) ? "红十方" : "对方";
+      const tdS = document.createElement("td"); tdS.textContent = state.scores.get(name) ?? 0;
+      tr.appendChild(tdN); tr.appendChild(tdT); tr.appendChild(tdS);
+      tb.appendChild(tr);
+    });
+  }
+
+  function renderHistory() {
+    const box = $("history");
+    if (state.history.length === 0) {
+      box.textContent = "暂无记录";
+      return;
+    }
+    box.innerHTML = state.history.map((h, idx) => `${idx+1}. ${h.desc}`).join("<br/>");
+  }
+
+  function exportCsv() {
+    const rows = [["玩家","阵营","总分"]];
+    state.players.forEach(n => rows.push([n, state.redTeam.has(n)?"红十方":"对方", String(state.scores.get(n)||0)]));
+    const csv = rows.map(r => r.map(x => `"${x.replaceAll('"','""')}"`).join(",")).join("\n");
+    const blob = new Blob([csv], {type:"text/csv;charset=utf-8"});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "红十计分.csv";
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  function applyNamesAndInit() {
+    updateRedTeamSizeLabel();
+    updateCaughtOptions();
+    const names = parseNamesToCount();
+    if (!names) return;
+    initPlayers(names);
+    saveToLocal();
+  }
+
+  // ====== Events ======
+  $("applyNames").onclick = () => applyNamesAndInit();
+
+  // 模式切换：立即生效（你说的“不交替”逻辑）
+  $("playerCount").onchange = () => {
+    const pc = getPlayerCount();
+    const raw = $("names").value.trim();
+    const names = raw ? [...new Set(raw.split(/[,，\s]+/).map(s => s.trim()).filter(Boolean))] : [];
+    $("names").value = (names.length >= pc) ? names.slice(0, pc).join(",") : (pc === 5 ? "A,B,C,D,E" : "A,B,C,D");
+    applyNamesAndInit();
+  };
+
+  $("redTeamSize").onchange = () => { updateCaughtOptions(); saveToLocal(); };
+  $("result").onchange = () => saveToLocal();
+  $("caught").onchange = () => saveToLocal();
+  $("ming").onchange = () => saveToLocal();
+
+  // 输入名字后也保存一下（防止只改了名字没点应用）
+  $("names").addEventListener("change", () => saveToLocal());
+
+  $("resetScores").onclick = () => {
+    state.players.forEach(n => state.scores.set(n, 0));
+    state.history = [];
+    renderScoreTable();
+    renderHistory();
+    saveToLocal();
+  };
+
+  $("clearLocal").onclick = () => {
+    clearLocal();
+    alert("已清空本地存档（刷新后将回到默认初始状态）。");
+  };
+
+  $("addRound").onclick = () => {
+    const playerCount = getPlayerCount();
+    const redTeamSize = Number($("redTeamSize").value);
+    const needPick = redTeamSize;
+
+    if (state.players.length !== playerCount) {
+      alert(`当前载入玩家数=${state.players.length}，但模式人数=${playerCount}。请点“应用”。`);
+      return;
+    }
+    if (state.redTeam.size !== needPick) {
+      alert(`请先勾选红十方成员：本模式需要选 ${needPick} 人（你目前选了 ${state.redTeam.size} 人）`);
+      return;
+    }
+
+    const result = $("result").value;
+    const caught = Number($("caught").value);
+    const isMing = $("ming").checked;
+
+    const delta = calcRoundDelta({result, caught, isMing, redTeamSize, playerCount});
+    const redNames = [...state.redTeam].join("、");
+    const desc = `${playerCount}人模式；红十方【${redNames}】${result==="redWin"?"赢":result==="redLose"?"输":"和"}；抓到${caught}家；${isMing?"明打×2":"暗打"}。`;
+
+    state.history.push({desc, delta});
+    applyDelta(delta);
+    renderScoreTable();
+    renderHistory();
+    saveToLocal();
+  };
+
+  $("undo").onclick = () => {
+    const last = state.history.pop();
+    if (!last) return;
+    last.delta.forEach((d, n) => state.scores.set(n, (state.scores.get(n)||0) - d));
+    renderScoreTable();
+    renderHistory();
+    saveToLocal();
+  };
+
+  $("exportCsv").onclick = exportCsv;
+
+  // ====== Init ======
+  updateRedTeamSizeLabel();
+  updateCaughtOptions();
+
+  // 优先：从本地恢复；否则：默认初始化
+  const restored = restoreFromLocal();
+  if (!restored) {
+    applyNamesAndInit();
+  }
+})();
+</script>
+</body>
+</html>
